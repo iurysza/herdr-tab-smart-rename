@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/iurysza/herdr-tab-smart-rename/compare/v0.8.0...v0.9.0) (2026-12-02)
+
+
+### Features
+
+* **native:** Smart Rename names the focused agent's pane when agents share a tab ([#79](https://github.com/iurysza/herdr-tab-smart-rename/issues/79)) ([f90350c](https://github.com/iurysza/herdr-tab-smart-rename/commit/f90350c990577d1d311ab9e540d87c0d179e3a92))
+
 ## [0.8.0](https://github.com/iurysza/herdr-tab-smart-rename/compare/v0.7.0...v0.8.0) (2026-11-23)
 
 
