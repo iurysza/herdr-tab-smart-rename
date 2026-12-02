@@ -739,6 +739,15 @@ test("install writes the trigger mod and binds a free key once, with a backup of
     assert.ok(rendered["main.js"].includes(`"${path.join(f.paths.current, "src/run-bun.sh")}"`));
     assert.ok(rendered["main.js"].includes(`"--config-dir",${JSON.stringify(f.paths.configDir)}`));
     assert.ok(rendered["main.js"].includes(`"HERDR_APP_HOME=${f.env.HERDR_APP_HOME}"`));
+    assert.ok(rendered["main.js"].includes("if (checking()) return;"));
+    assert.ok(rendered["main.js"].includes("openOverlay({"));
+    assert.ok(rendered["main.js"].includes("try { await renameNow(tab, pane); } finally { if (overlay) closeOverlay(overlay); }"));
+    assert.ok(rendered["main.js"].includes(JSON.stringify(path.join(f.paths.runtimeDir, "trigger.log"))));
+    const manifest = JSON.parse(rendered["mod.json"]);
+    assert.equal(manifest.overlay.kind, "window");
+    assert.equal(manifest.overlay.frame, "none");
+    assert.equal(manifest.overlay.width, undefined);
+    assert.equal(manifest.overlay.height, undefined);
     assert.equal(rendered["main.js"].includes("secret"), false);
     assert.equal(rendered["main.js"].includes("daemon-tab-do-not-inherit"), false);
 
@@ -810,4 +819,116 @@ test("uninstall removes the owned mod and only our key binding, keeping every ot
     assert.equal(again.trigger?.mod, "absent");
     assert.equal(again.trigger?.key, "absent");
   } finally { await f.cleanup(); }
+});
+
+test("upgrade waits for asynchronous launchctl bootout teardown before bootstrapping the new version", async () => {
+  const f = await fixture();
+
+  try {
+    await f.install(f.versions[0]);
+    const oldProcess = f.process;
+    let teardownPolls = 0;
+
+    const delayedController: NativeServiceController = {
+      inspect: async () => {
+        if (teardownPolls > 0) {
+          teardownPolls--;
+
+          return teardownPolls === 0 ? { state: "unknown" } : oldProcess;
+        }
+
+        return f.controller.inspect();
+      },
+      bootstrap: async (plist) => {
+        assert.equal(teardownPolls, 0, "bootstrap must wait until bootout teardown finishes");
+
+        return f.controller.bootstrap(plist);
+      },
+      bootout: async () => {
+        teardownPolls = 3;
+
+        return f.controller.bootout();
+      },
+    };
+
+    const upgraded = await nativeInstall(
+      "install",
+      { env: f.env, sourceRoot: f.versions[1]! },
+      { ...f.dependencies, controller: delayedController },
+    );
+
+    assert.equal(upgraded.installed, true);
+    assert.equal(upgraded.service, "running");
+    assert.equal(await readlink(f.paths.current), f.versions[1]);
+    assert.equal((await f.activation()).sourceRoot, f.versions[1]);
+  } finally { await f.cleanup(); }
+});
+
+test("rollback restores files and prior service even when the previous LaunchAgent is still unloading", async () => {
+  const f = await fixture();
+
+  try {
+    await f.install(f.versions[0]);
+    const saved = await Promise.all([f.paths.activation, f.paths.wrapper, f.paths.plist].map((file) => readFile(file)));
+    const oldProcess = f.process;
+    let lingeringOld = false;
+    let failedOnce = false;
+
+    const controller: NativeServiceController = {
+      inspect: async () => (lingeringOld ? oldProcess : f.controller.inspect()),
+      bootstrap: async (plist) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          lingeringOld = true;
+          throw new Error("simulated bootstrap failure while old process is still unloading");
+        }
+
+        return f.controller.bootstrap(plist);
+      },
+      bootout: async () => {
+        lingeringOld = false;
+
+        return f.controller.bootout();
+      },
+    };
+
+    await assert.rejects(
+      nativeInstall("install", { env: f.env, sourceRoot: f.versions[1]! }, { ...f.dependencies, controller }),
+      /previous activation and configuration restored/,
+    );
+
+    const restored = await Promise.all([f.paths.activation, f.paths.wrapper, f.paths.plist].map((file) => readFile(file)));
+    assert.deepEqual(restored, saved);
+    assert.equal(await readlink(f.paths.current), f.versions[0]);
+    assert.equal(f.process.state, "loaded");
+    assert.equal(f.activatedRoots.at(-1), f.versions[0]);
+  } finally { await f.cleanup(); }
+});
+
+test("launchctl controller retries transient EIO bootstrap failures while the service slot is absent", async () => {
+  const calls: string[][] = [];
+  let bootstrapAttempts = 0;
+
+  const controller = createNativeServiceController(
+    { HOME: "/disposable-home" },
+    501,
+    async (args) => {
+      calls.push(args);
+
+      if (args[0] === "bootstrap") {
+        bootstrapAttempts++;
+
+        return { stdout: "", exitCode: bootstrapAttempts < 3 ? 5 : 0 };
+      }
+
+      if (args[0] === "print") return { stdout: "", exitCode: 113 };
+
+      return { stdout: "", exitCode: 0 };
+    },
+    async () => {},
+  );
+
+  await controller.bootstrap("/disposable-home/Library/LaunchAgents/dev.herdr.tab-smart-rename.native.plist");
+  assert.equal(bootstrapAttempts, 3);
+  assert.equal(calls.filter((args) => args[0] === "print").length, 2);
 });

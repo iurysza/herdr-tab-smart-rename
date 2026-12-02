@@ -5,7 +5,8 @@ import { z } from "zod";
 import type { NativeActivation, NativeInstallPaths } from "./native-service.ts";
 
 // The in-app trigger: a headless herdr-app mod opened by one key. Opening it runs
-// `rename-now` for the focused tab through the installed payload, toasts, and closes.
+// `rename-now` for the focused tab and pane through the installed payload, toasts, and closes.
+// With two or more agents in the tab, rename-now names the focused agent's pane instead of the tab.
 export const TRIGGER_MOD = "smart-rename";
 
 export const TRIGGER_KEY = "ctrl-shift-r";
@@ -54,66 +55,105 @@ export function renderTriggerMod(activation: NativeActivation, paths: NativeInst
   const root = paths.current;
   const command = ["/usr/bin/env", "-i", ...env, path.join(root, "src/run-bun.sh"), path.join(root, "src/herdr-app-cli.ts"), "rename-now"];
   const tail = ["--config-dir", activation.configDir];
+  const log = path.join(paths.runtimeDir, "trigger.log");
 
-  const main = `// Smart Rename: name the focused tab now.
+  const main = `// Smart Rename: name the focused tab now, or the focused agent's pane when agents share the tab.
 ${OWNER_MARK}
-// Opened by a key as a 1×1 headless overlay (keys.json: "${TRIGGER_KEY}": "${TRIGGER_ACTION}").
-// On open it runs the installed native CLI for the focused tab (local or machine/ remote),
-// shows the result as a toast and closes itself. Nothing is drawn.
+// Opened by a key (keys.json: "${TRIGGER_KEY}": "${TRIGGER_ACTION}").
+// The toggle overlay reads focus, opens a zero-size frameless off-screen window overlay for the job,
+// and closes itself immediately so repeated presses never cancel an in-flight rename.
+// The job runs the installed native CLI, toasts the result, appends one line to trigger.log, and closes.
 
 import { View, div } from "gpui-kit";
-import { exec, focused, notify, props, closeOverlay } from "herdr";
+import { checking, closeOverlay, exec, focused, notify, openOverlay, props } from "herdr";
 
 const COMMAND = ${JSON.stringify(command)};
 const TAIL = ${JSON.stringify(tail)};
 const CWD = ${JSON.stringify(root)};
+const LOG = ${JSON.stringify(log)};
 
 function describe(result) {
   const changes = result.changes ?? [];
-  const change = changes.find((c) => c.kind === "tab") ?? changes[0];
-  if (change) return { level: "success", body: \`\${change.from} → \${change.to}\` };
+  const change = changes.find((c) => c.kind === "pane") ?? changes.find((c) => c.kind === "tab") ?? changes[0];
+  if (change) {
+    const kind = change.kind === "pane" ? "Pane" : "Tab";
+    return { level: "success", body: \`\${kind}: \${change.from || "unnamed"} → \${change.to}\` };
+  }
   const failed = (result.outcomes ?? []).find((o) => o.status === "failed");
   if (failed) return { level: "error", body: failed.reason ?? "rename failed" };
   const reason = result.reason ?? (result.outcomes ?? [])[0]?.reason;
-  return { level: "info", body: reason ? \`No change: \${reason}\` : "No change" };
+  if (!reason) return { level: "info", body: "No change" };
+  return { level: "info", body: /^Already named\\b/.test(reason) ? reason : \`No change: \${reason}\` };
 }
 
-async function renameNow(tab) {
+async function record(entry) {
   try {
-    const r = await exec(COMMAND[0], [...COMMAND.slice(1), "--tab", tab, ...TAIL], { cwd: CWD });
+    const line = JSON.stringify({ at: new Date().toISOString(), ...entry });
+    await exec("/bin/sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf "%s\\n" "$2" >> "$1"', "sh", LOG, line], { timeout: 5000 });
+  } catch {}
+}
+
+async function renameNow(tab, pane) {
+  try {
+    const target = pane ? ["--tab", tab, "--pane", pane] : ["--tab", tab];
+    const r = await exec(COMMAND[0], [...COMMAND.slice(1), ...target, ...TAIL], { cwd: CWD, timeout: 90_000 });
     let result = null;
     try { result = JSON.parse(r.stdout); } catch {}
     if (r.code !== 0 && !result) {
       const err = (r.stderr || r.stdout).trim().split("\\n").filter(Boolean).slice(-2).join(" ");
       notify({ title: "Smart Rename failed", body: err || \`exit \${r.code}\`, level: "error", timeout: 8000 });
+      await record({ tab, pane, code: r.code, error: err || \`exit \${r.code}\` });
       return;
     }
     const d = describe(result ?? {});
-    notify({ title: "Smart Rename", body: d.body, level: d.level, timeout: d.level === "error" ? 8000 : 4000 });
+    notify({ title: "Smart Rename", body: d.body, level: d.level, timeout: d.level === "error" ? 8000 : 5000 });
+    await record({ tab, pane, code: r.code, result: d.body });
   } catch (e) {
-    notify({ title: "Smart Rename failed", body: String(e?.message ?? e), level: "error", timeout: 8000 });
+    const error = String(e?.message ?? e);
+    notify({ title: "Smart Rename failed", body: error, level: "error", timeout: 8000 });
+    await record({ tab, pane, error });
   }
 }
 
 export default class SmartRename extends View {
   init(_props, cx) {
-    const overlay = props()?.overlay;
-    const tab = focused()?.tab;
-    if (!tab) notify({ title: "Smart Rename", body: "No focused tab", level: "warning", timeout: 3000 });
-    else {
-      notify({ title: "Smart Rename", body: "Naming tab…", level: "info", timeout: 2500 });
-      cx.spawn(async () => { await renameNow(tab); });
+    if (checking()) return;
+    const p = props() ?? {};
+    const overlay = p.overlay;
+    if (!p.job) {
+      const where = focused();
+      const tab = where?.tab;
+      if (!tab) {
+        notify({ title: "Smart Rename", body: "No focused tab", level: "warning", timeout: 3000 });
+      } else {
+        openOverlay({
+          mod: ${JSON.stringify(TRIGGER_MOD)},
+          props: { job: { tab, pane: where?.pane ?? null } },
+          kind: "window",
+          frame: "none",
+          at: { x: -100, y: -100 },
+        });
+      }
+      if (overlay) closeOverlay(overlay);
+      return;
     }
-    if (overlay) closeOverlay(overlay);
+    const { tab, pane } = p.job;
+    notify({ title: "Smart Rename", body: pane ? "Naming…" : "Naming tab…", level: "info", timeout: 3000 });
+    cx.spawn(async () => {
+      try { await renameNow(tab, pane); } finally { if (overlay) closeOverlay(overlay); }
+    });
   }
 
   render() {
-    return div().id("root").size(1);
+    return div().id("root").size(0);
   }
 }
 `;
 
-  return { "main.js": main, "mod.json": `{ "place": "none", "title": "Smart Rename", "overlay": { "width": 1, "height": 1 } }\n` };
+  return {
+    "main.js": main,
+    "mod.json": `{ "place": "none", "title": "Smart Rename", "overlay": { "kind": "window", "frame": "none", "at": { "x": -100, "y": -100 } } }\n`,
+  };
 }
 
 async function writeAtomic(file: string, text: string): Promise<void> {

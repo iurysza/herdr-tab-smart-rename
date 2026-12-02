@@ -54,7 +54,7 @@ smart-rename-native status
 smart-rename-native uninstall
 ```
 
-Install also adds an in-app trigger: the key `ctrl-shift-r` names the focused tab now, local or remote, and shows the result as a toast. It writes a headless mod to `$HERDR_APP_HOME/mods/smart-rename` and binds `ctrl-shift-r` to `mod.open:smart-rename` in the `global` section of `keys.json`, after saving a `keys.json.bak-<date>` copy beside it. It never changes a key you already bound: the result then reports `colliding`, and you can bind `mod.open:smart-rename` to another key yourself. A mod folder of the same name that is not ours is left alone. The trigger reclaims a name you typed for that tab, like `rename-now`.
+Install also adds an in-app trigger: the key `ctrl-shift-r` names the focused tab now, local or remote, and shows the result as a toast. When two or more agents share that tab, it names the focused agent's pane (`pane.rename`) instead of the tab. It writes a headless mod to `$HERDR_APP_HOME/mods/smart-rename` and binds `ctrl-shift-r` to `mod.open:smart-rename` in the `global` section of `keys.json`, after saving a `keys.json.bak-<date>` copy beside it. It never changes a key you already bound: the result then reports `colliding`, and you can bind `mod.open:smart-rename` to another key yourself. A mod folder of the same name that is not ours is left alone. The trigger reclaims a name you typed for that tab, like `rename-now`.
 
 Uninstall removes only owned activation files, the service, the owned mod and that one key binding (again with a backup). It keeps private configuration, naming state, and versioned source. Status reports launchd process state, worker health, target counts, and the latest safe failure summary. A ready supervisor can have offline or blocked targets. Those targets preserve their state without blocking other tabs.
 
@@ -69,6 +69,8 @@ To name one explicit tab, install dependencies in a checkout and list IDs with `
 ```sh
 bun src/herdr-app-cli.ts once --tab "$TAB_ID" --config-dir "$CONFIG_DIR"
 bun src/herdr-app-cli.ts rename-now --tab "$TAB_ID" --config-dir "$CONFIG_DIR"
+# Name one agent's pane when several agents share the tab:
+bun src/herdr-app-cli.ts rename-now --tab "$TAB_ID" --pane "$PANE_ID" --config-dir "$CONFIG_DIR"
 bun src/herdr-app-cli.ts dry-run --tab "$TAB_ID" --config-dir "$CONFIG_DIR"
 bun src/herdr-app-cli.ts watch --tab "$TAB_ID" --config-dir "$CONFIG_DIR"
 ```

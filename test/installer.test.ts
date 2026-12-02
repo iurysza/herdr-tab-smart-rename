@@ -3,7 +3,7 @@ import { test as bunTest } from "bun:test";
 const test = process.platform === "win32" ? bunTest.skip : bunTest;
 
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -160,7 +160,13 @@ test("shell installer checks syntax and needs a caller terminal before changing 
   try {
     const syntax = await run(["sh", "-n", value.installer], environment(value));
     assert.equal(syntax.exitCode, 0, syntax.stderr);
-    const result = await run(["/bin/sh", value.installer], environment(value));
+
+    // Run in a new session so a developer's interactive /dev/tty does not leak into the no-TTY check.
+    const result = await run(
+      ["python3", "-c", "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])", "/bin/sh", value.installer],
+      environment(value),
+    );
+
     assert.equal(result.exitCode, 1);
     assert.match(result.stderr, /interactive caller terminal/);
     await assert.rejects(readFile(value.commandLog));
@@ -243,7 +249,7 @@ const nativeTag = "v0.6.6";
 const nativeCommit = "a".repeat(40);
 
 async function nativeFixture() {
-  const root = await mkdtemp(path.join(os.tmpdir(), "native-bootstrap-"));
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "native-bootstrap-")));
   const bin = path.join(root, "bin");
   const source = path.join(root, "checkout");
   const assets = path.join(root, "release");

@@ -129,6 +129,11 @@ export interface NativeServiceController {
 
 export type LaunchctlCommand = (args: string[]) => Promise<{ stdout: string; exitCode: number }>;
 
+// launchctl bootstrap can transiently return EIO (5) or EALREADY (37) right after bootout while launchd finishes teardown.
+const TRANSIENT_BOOTSTRAP_EXITS = new Set([5, 37]);
+
+const BOOTSTRAP_RETRY_ATTEMPTS = 5;
+
 export function createNativeServiceController(
   env: NodeJS.ProcessEnv,
   uid: number,
@@ -148,29 +153,41 @@ export function createNativeServiceController(
       return { stdout, exitCode };
     } finally { clearTimeout(timer); }
   },
+  sleep: (milliseconds: number) => Promise<void> = Bun.sleep,
 ): NativeServiceController {
   const domain = `gui/${uid}`;
   const target = `${domain}/${NATIVE_SERVICE_LABEL}`;
 
+  const inspect = async (): Promise<NativeServiceProcess> => {
+    const result = await command(["print", target]);
+
+    if (result.exitCode === 113) return { state: "absent" };
+
+    if (result.exitCode !== 0) return { state: "unknown" };
+    const plist = /^\s*path = (.+)$/m.exec(result.stdout)?.[1];
+    const program = /^\s*program = (.+)$/m.exec(result.stdout)?.[1];
+    const pid = /^\s*pid = (\d+)$/m.exec(result.stdout)?.[1];
+
+    if (!plist || !program) return { state: "unknown" };
+
+    return { state: "loaded", plist: plist.trim(), program: program.trim(), pid: pid ? Number(pid) : null };
+  };
+
   return {
-    inspect: async () => {
-      const result = await command(["print", target]);
-
-      if (result.exitCode === 113) return { state: "absent" };
-
-      if (result.exitCode !== 0) return { state: "unknown" };
-      const plist = /^\s*path = (.+)$/m.exec(result.stdout)?.[1];
-      const program = /^\s*program = (.+)$/m.exec(result.stdout)?.[1];
-      const pid = /^\s*pid = (\d+)$/m.exec(result.stdout)?.[1];
-
-      if (!plist || !program) return { state: "unknown" };
-
-      return { state: "loaded", plist: plist.trim(), program: program.trim(), pid: pid ? Number(pid) : null };
-    },
+    inspect,
     bootstrap: async (plist) => {
-      const result = await command(["bootstrap", domain, plist]);
+      for (let attempt = 1; ; attempt++) {
+        const result = await command(["bootstrap", domain, plist]);
 
-      if (result.exitCode !== 0) throw new NativeInstallError("Native LaunchAgent bootstrap failed");
+        if (result.exitCode === 0) return;
+
+        if (attempt >= BOOTSTRAP_RETRY_ATTEMPTS || !TRANSIENT_BOOTSTRAP_EXITS.has(result.exitCode))
+          throw new NativeInstallError("Native LaunchAgent bootstrap failed");
+        const state = (await inspect()).state;
+
+        if (state === "loaded") throw new NativeInstallError("Native LaunchAgent bootstrap failed");
+        await sleep(200 * attempt);
+      }
     },
     bootout: async () => {
       const result = await command(["bootout", target]);

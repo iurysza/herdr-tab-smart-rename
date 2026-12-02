@@ -53,7 +53,7 @@ smart-rename-native status
 
 Open a tab in the Herdr app and start a task, such as a test run or an agent prompt. Background naming updates the tab label automatically once it has clear task context, and it leaves any name you typed yourself alone.
 
-To name the focused local or remote tab immediately, press `ctrl-shift-r`. The shortcut replaces a name you set yourself and shows the result in a toast. If `ctrl-shift-r` is already bound to another command, install leaves your binding untouched and reports `colliding`; bind `mod.open:smart-rename` to a free key.
+To name the focused local or remote tab immediately, press `ctrl-shift-r`. When two or more agents share the tab, it names the focused agent's pane instead, from that pane's own context, and leaves the tab and the other panes alone. It marks that name with the terminal label `smart-rename.pane`, so Herdr Inbox shows it above Pi's session title. The shortcut replaces a name you set yourself and shows the result in a toast. If `ctrl-shift-r` is already bound to another command, install leaves your binding untouched and reports `colliding`; bind `mod.open:smart-rename` to a free key.
 
 To remove the service later:
 

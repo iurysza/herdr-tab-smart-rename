@@ -33,17 +33,59 @@ const Topology = z.object({
   })),
 });
 
+// A pane is a layout block; its name, when someone gave one (`pane.rename`), is the block's `title`.
+interface LayoutTree {
+  type?: string | undefined;
+  id?: string | undefined;
+  title?: string | undefined;
+  children?: LayoutTree[] | undefined;
+}
+
+const LayoutTreeSchema: z.ZodType<LayoutTree> = z.lazy(() => z.object({
+  type: z.string().optional(),
+  id: z.string().optional(),
+  title: z.string().optional(),
+  children: z.array(LayoutTreeSchema).optional(),
+}));
+
 const LayoutDocument = z.object({
   version: z.number().int().nonnegative(),
   value: z.object({
     spaces: z.array(z.object({
       id: z.string(),
-      tabs: z.array(z.object({ id: z.string(), name: z.string() })),
+      tabs: z.array(z.object({ id: z.string(), name: z.string(), root: LayoutTreeSchema.optional() })),
     })),
   }),
 });
 
 type Layout = z.infer<typeof LayoutDocument>;
+
+// Pane names in one tab's layout tree, by bare pane ID. Unnamed panes map to "".
+export function layoutPaneNames(root: LayoutTree | undefined): Map<string, string> {
+  const names = new Map<string, string>();
+  const stack = root ? [root] : [];
+
+  for (let node = stack.pop(); node; node = stack.pop()) {
+    if (node.type === "block" && node.id) names.set(node.id, node.title ?? "");
+    stack.push(...node.children ?? []);
+  }
+
+  return names;
+}
+
+// The terminal label that marks a pane name Smart Rename wrote. Its value is that name, so the Inbox ranks it above
+// Pi's session title only while the pane still carries it; a name typed later no longer matches.
+export const SMART_PANE_LABEL = "smart-rename.pane";
+
+// Smart Rename's default target for one tab: the focused agent's pane when two or more agents share the tab,
+// else the tab. Pane IDs are as the app reports them (machine-qualified for remote tabs).
+export function nativeRenameScope(snap: HerdrSnapshot, tab: string, pane: string | undefined): { kind: "tab" } | { kind: "pane"; pane: string } {
+  const agents = snap.panes.filter((item) => item.tab_id === tab && item.agent);
+
+  return pane && agents.length > 1 && agents.some((item) => item.pane_id === pane)
+    ? { kind: "pane", pane }
+    : { kind: "tab" };
+}
 
 const WindowStatus = z.object({
   tab: z.string().nullable(),
@@ -202,6 +244,8 @@ export class HerdrAppClient {
   readonly #core: string;
   readonly #env: NodeJS.ProcessEnv;
   #binding: NativeBinding | undefined;
+  // Each pane's terminal from the latest snapshot, for the pane name mark.
+  readonly #paneTerminals = new Map<string, string>();
 
   constructor(tab: string, env: NodeJS.ProcessEnv = process.env, command = nativeCommand(env)) {
     this.target = parseNativeTarget(tab);
@@ -316,6 +360,7 @@ export class HerdrAppClient {
         ?.tabs.find((item) => item.id === this.target.bare);
 
       if (!stored || (stored.name && stored.name !== tab.name)) throw this.mismatch();
+      const paneNames = layoutPaneNames(stored.root);
       snap.workspaces.push({
         workspace_id: space.id,
         label: space.name,
@@ -348,12 +393,14 @@ export class HerdrAppClient {
           terminal_id: placement.terminal,
           tab_id: tab.id,
           workspace_id: space.id,
-          label: "",
+          label: paneNames.get(this.bareId(placement.pane)) ?? "",
           cwd: facts.cwd,
           foreground_cwd: facts.foreground?.cwd || facts.cwd,
           // Hashed stale-result identity: terminal creation, Pi session, argv and remote core.
           agent_session: { kind: "id", value: fingerprint(binding ? [binding.core, binding.session, ...source] : source) },
         };
+
+        this.#paneTerminals.set(placement.pane, placement.terminal);
 
         if (placement.app) pane.agent = placement.app;
 
@@ -429,7 +476,13 @@ export class HerdrAppClient {
     };
   }
 
+  private storedPane(document: Layout, pane: string): string | undefined {
+    return layoutPaneNames(this.storedTab(document)?.root).get(this.bareId(pane));
+  }
+
   async rename(kind: "workspace" | "tab" | "pane", id: string, label: string, expectedName?: string): ReturnType<ServiceDependencies["rename"]> {
+    if (kind === "pane") return this.renamePane(id, label, expectedName);
+
     if (kind !== "tab" || id !== this.target.id)
       throw new Error("Native naming can only write its explicitly selected tab");
     const binding = await this.bind();
@@ -451,13 +504,41 @@ export class HerdrAppClient {
     await this.confirm(binding, before, label);
   }
 
+  // Names one pane of the selected tab. Its siblings and the tab keep their names.
+  private async renamePane(pane: string, label: string, expectedName?: string): ReturnType<ServiceDependencies["rename"]> {
+    const binding = await this.bind();
+
+    await this.verify(binding);
+    const before = this.storedPane(await this.document(binding), pane);
+
+    await this.verify(binding);
+
+    if (before === undefined) return { status: "skipped", reason: "native pane closed or left its tab before write" };
+
+    if (expectedName === undefined || before !== expectedName)
+      return { status: "skipped", reason: "native pane name changed before write" };
+    const terminal = this.#paneTerminals.get(pane);
+
+    if (!terminal) return { status: "skipped", reason: "native pane has no live terminal to mark" };
+
+    // Mark first: a mark left by a failed write never matches the pane's name, so it changes nothing.
+    await this.#command(this.#core, ["label", terminal, `${SMART_PANE_LABEL}=${label}`]);
+    z.object({ ok: z.literal(true) }).parse(JSON.parse(
+      await this.#command(this.#app, ["do", "pane.rename", JSON.stringify({ pane, name: label })]),
+    ));
+    await this.confirm(binding, before, label, (document) => this.storedPane(document, pane));
+  }
+
   // App acknowledgement precedes layout persistence. Read back; never re-issue the write.
-  private async confirm(binding: NativeBinding, before: string | undefined, label: string): Promise<void> {
+  private async confirm(
+    binding: NativeBinding, before: string | undefined, label: string,
+    read: (document: Layout) => string | undefined = (document) => this.storedTab(document)?.name,
+  ): Promise<void> {
     const deadline = performance.now() + CONFIRM_TIMEOUT_MS;
 
     for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
       await this.verify(binding);
-      const name = this.storedTab(await this.document(binding))?.name;
+      const name = read(await this.document(binding));
 
       if (name === label) return this.verify(binding);
 
@@ -504,12 +585,15 @@ export interface NativeServiceOptions {
   namer?: Namer;
   dryRun?: boolean;
   command?: NativeCommand;
+  // What this service may write. Background runs name tabs only; an explicit Smart Rename may also name a pane.
+  targetKinds?: readonly ("tab" | "pane")[];
 }
 
 export interface NativeService {
   readonly service: AutoNameService;
   readonly target: NativeTarget;
   readonly stateDir: string;
+  readonly client: HerdrAppClient;
 }
 
 export async function createNativeService(options: NativeServiceOptions): Promise<NativeService> {
@@ -524,6 +608,7 @@ export async function createNativeService(options: NativeServiceOptions): Promis
   return {
     target: client.target,
     stateDir,
+    client,
     service: new AutoNameService({
       stateFile: paths.state,
       stateLock: paths.stateLock,
@@ -531,7 +616,7 @@ export async function createNativeService(options: NativeServiceOptions): Promis
       namer: options.namer ?? new ModelSourceNamer(env),
       dryRun: options.dryRun ?? false,
       dependencies: client.dependencies(),
-      targetKinds: ["tab"],
+      targetKinds: options.targetKinds ?? ["tab"],
       transcriptAgents: [],
       // No daemon progress marker: an API label must not become the user's native name.
     }),

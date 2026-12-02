@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { createNativeService, isTransientNativeError, nativeAppHome, parseNativeTarget, type NativeServiceOptions } from "./herdr-app.ts";
+import { createNativeService, isTransientNativeError, nativeAppHome, nativeRenameScope, parseNativeTarget, type NativeServiceOptions } from "./herdr-app.ts";
 import { acquireLock, ensurePrivateDir } from "./storage.ts";
 import { sanitizeText } from "./text.ts";
 
@@ -13,6 +13,7 @@ export function nativeOptions(args: string[], env: NodeJS.ProcessEnv = process.e
     allowPositionals: true,
     options: {
       tab: { type: "string" },
+      pane: { type: "string" },
       "state-dir": { type: "string" },
       "config-dir": { type: "string" },
     },
@@ -22,7 +23,10 @@ export function nativeOptions(args: string[], env: NodeJS.ProcessEnv = process.e
   const tab = values.tab;
 
   if (!command || positionals.length !== 1 || !["once", "rename-now", "dry-run", "watch"].includes(command) || !tab)
-    throw new Error("usage: herdr-app-cli.ts once|rename-now|dry-run|watch --tab <tbN|machine/tbN> [--state-dir PATH] [--config-dir PATH]");
+    throw new Error("usage: herdr-app-cli.ts once|rename-now|dry-run|watch --tab <tbN|machine/tbN> [--pane <pN|machine/pN>] [--state-dir PATH] [--config-dir PATH]");
+
+  if (values.pane !== undefined && command !== "rename-now")
+    throw new Error("--pane only applies to rename-now");
 
   try {
     parseNativeTarget(tab);
@@ -43,16 +47,23 @@ export function nativeOptions(args: string[], env: NodeJS.ProcessEnv = process.e
 
   if (values["config-dir"]) nativeEnv.HERDR_PLUGIN_CONFIG_DIR = values["config-dir"];
 
-  return { action: command, tab, stateDir, env: nativeEnv, dryRun: command === "dry-run" };
+  return { action: command, tab, pane: values.pane, stateDir, env: nativeEnv, dryRun: command === "dry-run" };
 }
 
-export async function runNativeOnce(options: NativeServiceOptions, reclaim = false) {
-  const { service } = await createNativeService(options);
+export interface NativeOnceOptions extends NativeServiceOptions {
+  // The focused pane, from the in-app trigger. With two or more agents in the tab, rename-now names it, not the tab.
+  pane?: string | undefined;
+}
+
+export async function runNativeOnce(options: NativeOnceOptions, reclaim = false) {
+  const { service, client } = await createNativeService({ ...options, targetKinds: reclaim ? ["tab", "pane"] : ["tab"] });
 
   try {
-    const result = await service.evaluate(options.tab, reclaim
-      ? { resetKind: "tab", forceRefresh: true }
-      : {});
+    const scope = reclaim ? nativeRenameScope(await client.snapshot(), options.tab, options.pane) : null;
+
+    const result = await service.evaluate(options.tab, scope?.kind === "pane"
+      ? { resetKind: "pane", targetPaneId: scope.pane, forceRefresh: true }
+      : scope ? { resetKind: "tab", forceRefresh: true } : {});
 
     if (!result) throw new Error(`Native tab ${options.tab} is closed or unavailable`);
 

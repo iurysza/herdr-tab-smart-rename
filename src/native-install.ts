@@ -14,7 +14,8 @@ import { acquireLock } from "./storage.ts";
 import { sanitizeText } from "./text.ts";
 import { installTrigger, uninstallTrigger, type TriggerResult } from "./native-trigger.ts";
 import {
-  createNativeServiceController, nativeInstallPaths, NativeInstallError, NATIVE_ENV_KEYS, NATIVE_READY_TIMEOUT_MS,
+  createNativeServiceController, nativeInstallPaths, NativeInstallError, NATIVE_ENV_KEYS,
+  NATIVE_LAUNCHCTL_TIMEOUT_MS, NATIVE_READY_TIMEOUT_MS,
   renderNativePlist, renderNativeWrapper, validateActivation,
   type NativeActivation, type NativeInstallPaths, type NativeServiceController, type NativeServiceProcess,
 } from "./native-service.ts";
@@ -127,11 +128,70 @@ async function ownedSnapshot(paths: NativeInstallPaths): Promise<InstallationSna
   return { activationFile, plist, wrapper, current, activation };
 }
 
-function assertServiceOwned(process: NativeServiceProcess, activation: NativeActivation | null, paths: NativeInstallPaths): void {
-  if (process.state === "unknown") throw new NativeInstallError("Cannot determine native LaunchAgent ownership");
+function isOwnedService(
+  service: NativeServiceProcess,
+  activations: readonly (NativeActivation | null)[],
+  paths: NativeInstallPaths,
+): boolean {
+  if (service.state !== "loaded") return false;
 
-  if (process.state === "loaded" && (!activation || process.plist !== paths.plist || process.program !== path.join(activation.sourceRoot, "src/run-bun.sh")))
+  return activations.some((activation) =>
+    activation !== null
+    && service.plist === paths.plist
+    && service.program === path.join(activation.sourceRoot, "src/run-bun.sh"),
+  );
+}
+
+function assertServiceOwned(service: NativeServiceProcess, activation: NativeActivation | null, paths: NativeInstallPaths): void {
+  if (service.state === "unknown") throw new NativeInstallError("Cannot determine native LaunchAgent ownership");
+
+  if (service.state === "loaded" && !isOwnedService(service, [activation], paths))
     throw new NativeInstallError("Native service label belongs to an unrelated LaunchAgent; refusing to change it");
+}
+
+function pidRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch (error) {
+    return z.object({ code: z.literal("EPERM") }).safeParse(error).success;
+  }
+}
+
+async function supervisorLockLive(runtimeDir: string): Promise<boolean> {
+  try {
+    const raw = await readFile(path.join(runtimeDir, "supervisor.lock"), "utf8");
+    const parsed = z.object({ pid: z.number().int().positive() }).safeParse(JSON.parse(raw));
+
+    return parsed.success && pidRunning(parsed.data.pid);
+  } catch { return false; }
+}
+
+// launchctl bootout returns asynchronously on macOS while launchd stops the old worker.
+// Wait until the service slot is absent and any previous supervisor has released its lock before bootstrapping.
+async function waitAbsent(
+  controller: NativeServiceController,
+  activations: readonly (NativeActivation | null)[],
+  paths: NativeInstallPaths,
+  dependencies: NativeInstallDependencies,
+): Promise<void> {
+  const now = dependencies.now ?? Date.now;
+  const sleep = dependencies.sleep ?? Bun.sleep;
+  const deadline = now() + NATIVE_LAUNCHCTL_TIMEOUT_MS;
+
+  for (;;) {
+    const current = await controller.inspect();
+
+    if (current.state === "loaded" && !isOwnedService(current, activations, paths))
+      throw new NativeInstallError("Native service label belongs to an unrelated LaunchAgent; refusing to change it");
+
+    if (current.state === "absent" && !(await supervisorLockLive(paths.runtimeDir))) return;
+
+    if (now() >= deadline)
+      throw new NativeInstallError("Native LaunchAgent did not stop after bootout");
+    await sleep(100);
+  }
 }
 
 async function writeAtomic(file: string, bytes: string | Buffer, mode: number): Promise<void> {
@@ -309,14 +369,20 @@ async function rollbackService(
   paths: NativeInstallPaths, snapshot: InstallationSnapshot, previous: NativeServiceProcess,
   controller: NativeServiceController, attempted: NativeActivation | null,
   restoreConfiguration: () => Promise<void> = async () => {},
+  dependencies: NativeInstallDependencies = {},
 ): Promise<void> {
+  const owned = [attempted, snapshot.activation];
   const current = await controller.inspect();
 
-  if (attempted) {
-    assertServiceOwned(current, attempted, paths);
+  if (current.state === "loaded") {
+    if (!isOwnedService(current, owned, paths))
+      throw new NativeInstallError("Native service label belongs to an unrelated LaunchAgent; refusing to change it");
+    await controller.bootout();
+    await waitAbsent(controller, owned, paths, dependencies);
+  } else if (current.state === "unknown") {
+    await waitAbsent(controller, owned, paths, dependencies);
+  }
 
-    if (current.state === "loaded") await controller.bootout();
-  } else assertServiceOwned(current, snapshot.activation, paths);
   await restore(paths, snapshot);
   // A prior worker must never restart against a failed setup's temporary keys.
   await restoreConfiguration();
@@ -351,13 +417,17 @@ export async function nativeInstall(
 
     if (action === "uninstall") {
       try {
-        if (previous.state === "loaded") await controller.bootout();
+        if (previous.state === "loaded") {
+          await controller.bootout();
+          await waitAbsent(controller, [snapshot.activation], paths, dependencies);
+        }
+
         await rm(paths.plist, { force: true });
         await rm(paths.wrapper, { force: true });
         await rm(paths.current, { force: true });
         await rm(paths.activation, { force: true });
       } catch {
-        await rollbackService(paths, snapshot, previous, controller, null).catch(() => {
+        await rollbackService(paths, snapshot, previous, controller, null, async () => {}, dependencies).catch(() => {
           throw new NativeInstallError("Native uninstall failed and rollback was incomplete");
         });
         throw new NativeInstallError("Native uninstall failed; previous activation restored");
@@ -421,7 +491,11 @@ export async function nativeInstall(
         }
       }
 
-      if (previous.state === "loaded") await controller.bootout();
+      if (previous.state === "loaded") {
+        await controller.bootout();
+        await waitAbsent(controller, [snapshot.activation], paths, dependencies);
+      }
+
       await chmod(paths.dataRoot, 0o700);
       await mkdir(paths.runtimeDir, { recursive: true, mode: 0o700 });
       const runtime = await lstat(paths.runtimeDir);
@@ -447,7 +521,7 @@ export async function nativeInstall(
     } catch (error) {
       let rolledBack = true;
 
-      try { await rollbackService(paths, snapshot, previous, controller, attempted, restoreConfiguration); } catch { rolledBack = false; }
+      try { await rollbackService(paths, snapshot, previous, controller, attempted, restoreConfiguration, dependencies); } catch { rolledBack = false; }
 
       if (!configurationRestored) {
         try { await restoreConfiguration(); } catch { rolledBack = false; }
