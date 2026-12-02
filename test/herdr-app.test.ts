@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createNativeService, HerdrAppClient, NativeTargetError, type NativeCommand } from "../src/herdr-app.ts";
+import { createNativeService, HerdrAppClient, layoutPaneNames, nativeRenameScope, NativeTargetError, type NativeCommand } from "../src/herdr-app.ts";
 import { nativeOptions, runNativeOnce, watchNative } from "../src/herdr-app-cli.ts";
 import { gitRoot } from "../src/herdr.ts";
 import { type Namer } from "../src/provider.ts";
@@ -31,6 +31,11 @@ interface FixtureState {
   afterWrite: () => void;
   // App hides a disconnecting remote's spaces while its document survives.
   appHidden: boolean;
+  // Pane names in the layout document, by bare pane ID.
+  paneNames: Record<string, string>;
+  // Terminal labels written through `hc label`, by terminal address.
+  marks: Record<string, string>;
+  paneWrites: number;
 }
 
 // `remote` qualifies app IDs with that machine; core facts keep bare labels.
@@ -56,6 +61,14 @@ async function fixture(initialName = "", remote: string | null = null) {
     split: false, focusedPane: q("p1"),
     core: "core-a", session: "session-a", machineState: "connected", docError: null,
     persistLag: 0, afterWrite: () => {}, appHidden: false,
+    paneNames: {}, paneWrites: 0, marks: {},
+  };
+
+  // An unnamed pane's block has no title.
+  const block = (id: string) => {
+    const title = state.paneNames[id];
+
+    return title === undefined ? { type: "block", id } : { type: "block", id, title };
   };
 
   const command: NativeCommand = async (program, args, input) => {
@@ -96,7 +109,8 @@ async function fixture(initialName = "", remote: string | null = null) {
 
       // Remote documents use bare IDs.
       return JSON.stringify({ id: "smart-rename-native", result: { version: 1, value: { spaces: [{
-        id: "sp1", tabs: state.closed ? [] : [{ id: "tb1", name: state.storedName ?? state.name }],
+        id: "sp1", tabs: state.closed ? [] : [{ id: "tb1", name: state.storedName ?? state.name,
+          root: { type: "row", id: "tb1", children: [block("p1"), ...state.split ? [block("p3")] : []] } }],
       }] } } });
     }
 
@@ -110,6 +124,25 @@ async function fixture(initialName = "", remote: string | null = null) {
     }
 
     if (args[0] === "read") return JSON.stringify({ text: state.read });
+
+    if (args[0] === "label") {
+      const [key, value] = args[2]!.split(/=(.*)/s);
+
+      assert.equal(key, "smart-rename.pane", "Smart Rename writes only its own label");
+      state.marks[args[1]!] = value!;
+
+      return "";
+    }
+
+    if (args[0] === "do" && args[1] === "pane.rename") {
+      const params = JSON.parse(args[2]!);
+
+      assert.ok([q("p1"), q("p3")].includes(params.pane), "pane writes stay in the selected tab");
+      state.paneNames[params.pane.split("/").at(-1)] = params.name;
+      state.paneWrites++;
+
+      return '{"ok":true}';
+    }
 
     if (args[0] === "do") {
       assert.equal(args[1], "tab.rename");
@@ -352,7 +385,11 @@ test("native backend rejects unrelated write targets and daemon IDs", async () =
   const client = new HerdrAppClient("tb1", {}, f.command);
 
   try {
-    await assert.rejects(client.rename("pane", "p1", "Wrong"), /explicitly selected tab/);
+    // Pane writes stay inside the selected tab and its machine, and only over the name read before inference.
+    assert.deepEqual(await client.rename("pane", "p2", "Wrong", ""), { status: "skipped", reason: "native pane closed or left its tab before write" });
+    assert.deepEqual(await client.rename("pane", "p1", "Wrong"), { status: "skipped", reason: "native pane name changed before write" });
+    await assert.rejects(client.rename("pane", "work/p1", "Wrong", ""), /different machine/);
+    assert.equal(f.state.paneWrites, 0);
     await assert.rejects(client.rename("tab", "tb2", "Wrong"), /explicitly selected tab/);
     assert.throws(() => new HerdrAppClient("w1:t1"), /native tab ID/);
     assert.throws(() => new HerdrAppClient("local/tb1"), /native tab ID/);
@@ -365,6 +402,8 @@ test("native CLI requires an explicit native target despite inherited daemon IDs
 
   assert.throws(() => nativeOptions(["rename-now"], env), /usage:/);
   assert.throws(() => nativeOptions(["rename-now", "--tab", "w1:t1"], env), /not a daemon tab/);
+  assert.throws(() => nativeOptions(["watch", "--tab", "tb1", "--pane", "p1"], env), /--pane only applies to rename-now/);
+  assert.equal(nativeOptions(["rename-now", "--tab", "tb1", "--pane", "p1"], env).pane, "p1");
   const options = nativeOptions(["once", "--tab", "tb1", "--config-dir", "/chosen/config"], env);
 
   assert.equal(options.tab, "tb1");
@@ -508,6 +547,122 @@ test("a split native tab uses the focused agent and only reads its screen", asyn
     assert.equal(f.calls.filter((call) => call[1] === "read").length, 1);
     assert.equal(f.calls.find((call) => call[1] === "read")?.[2], "t3");
   } finally { await service.close(); await f.cleanup(); }
+});
+
+test("pane names come from the layout document's block titles", () => {
+  const names = layoutPaneNames({ type: "row", id: "tb1", children: [
+    { type: "block", id: "p1", title: "Fleet Rollout" },
+    { type: "column", id: "c1", children: [{ type: "block", id: "p2" }] },
+  ] });
+
+  assert.deepEqual(Object.fromEntries(names), { p1: "Fleet Rollout", p2: "" });
+  assert.equal(layoutPaneNames(undefined).size, 0);
+});
+
+test("Smart Rename names the focused agent's pane only when agents share the tab", async () => {
+  const f = await fixture("Prepare Fleet PRs");
+
+  try {
+    const client = new HerdrAppClient("tb1", {}, f.command);
+
+    assert.deepEqual(nativeRenameScope(await client.snapshot(), "tb1", "p1"), { kind: "tab" }, "one agent: the tab");
+    f.state.split = true;
+    const shared = await client.snapshot();
+
+    assert.deepEqual(nativeRenameScope(shared, "tb1", "p3"), { kind: "pane", pane: "p3" });
+    assert.deepEqual(nativeRenameScope(shared, "tb1", undefined), { kind: "tab" }, "no focused pane: the tab");
+    assert.deepEqual(nativeRenameScope(shared, "tb1", "p2"), { kind: "tab" }, "a pane outside the tab: the tab");
+  } finally { await f.cleanup(); }
+});
+
+test("rename-now in a shared tab names only the focused agent's pane from its own context", async () => {
+  const f = await fixture("Prepare Fleet PRs");
+
+  f.state.split = true;
+  f.state.paneNames = { p1: "", p3: "" };
+
+  try {
+    const result = await runNativeOnce({ ...f.options, pane: "p3" }, true);
+
+    assert.deepEqual(result.changes.map((c) => [c.kind, c.id, c.to]), [["pane", "p3", "Review Native Adapter"]]);
+    assert.deepEqual(f.state.paneNames, { p1: "", p3: "Review Native Adapter" }, "worker B keeps its name");
+    assert.deepEqual(f.state.marks, { t3: "Review Native Adapter" }, "only the renamed worker carries the mark");
+    assert.equal(f.state.name, "Prepare Fleet PRs", "the shared tab keeps its name");
+    assert.equal(f.state.writes, 0);
+    assert.equal(f.state.paneWrites, 1);
+    assert.deepEqual(f.calls.filter((call) => call[1] === "read").map((call) => call[2]), ["t3"]);
+    assert.equal(JSON.stringify(f.contexts).includes("job.py"), false, "the sibling's process is not provider context");
+    assert.equal(JSON.stringify(f.contexts).includes("api.js"), true);
+
+    // The written name shows up as the pane's label on the next read.
+    const snap = await new HerdrAppClient("tb1", {}, f.command).snapshot();
+
+    assert.equal(snap.panes.find((p) => p.pane_id === "p3")?.label, "Review Native Adapter");
+  } finally { await f.cleanup(); }
+});
+
+test("rename-now with one agent still names the tab", async () => {
+  const f = await fixture();
+
+  try {
+    const result = await runNativeOnce({ ...f.options, pane: "p1" }, true);
+
+    assert.deepEqual(result.changes.map((c) => c.kind), ["tab"]);
+    assert.equal(f.state.name, "Review Native Adapter");
+    assert.equal(f.state.paneWrites, 0);
+    assert.deepEqual(f.state.marks, {});
+  } finally { await f.cleanup(); }
+});
+
+test("background runs never write pane names and keep a person's pane name", async () => {
+  const f = await fixture();
+
+  f.state.split = true;
+  f.state.paneNames = { p1: "My Worker", p3: "" };
+
+  try {
+    const result = await runNativeOnce(f.options);
+
+    assert.equal(result.changes.some((c) => c.kind === "pane"), false);
+    assert.equal(f.state.paneWrites, 0);
+    assert.deepEqual(f.state.paneNames, { p1: "My Worker", p3: "" });
+
+    // Naming worker B leaves A's manual name alone; a later background run still does.
+    await runNativeOnce({ ...f.options, pane: "p3" }, true);
+    await runNativeOnce(f.options);
+    assert.deepEqual(f.state.paneNames, { p1: "My Worker", p3: "Review Native Adapter" });
+  } finally { await f.cleanup(); }
+});
+
+test("a pane renamed by hand during inference is not overwritten", async () => {
+  const f = await fixture("Prepare Fleet PRs");
+
+  f.state.split = true;
+  f.state.beforeSuggestion = async () => { f.state.paneNames.p3 = "Typed By Hand"; };
+
+  try {
+    const result = await runNativeOnce({ ...f.options, pane: "p3" }, true);
+
+    assert.equal(result.changes.length, 0);
+    assert.equal(f.state.paneNames.p3, "Typed By Hand");
+    assert.equal(f.state.paneWrites, 0);
+    assert.deepEqual(f.state.marks, {}, "a refused write leaves no mark");
+  } finally { await f.cleanup(); }
+});
+
+test("remote rename-now names a qualified pane and compares bare document IDs", async () => {
+  const f = await fixture("Prepare Fleet PRs", "work");
+
+  f.state.split = true;
+
+  try {
+    const result = await runNativeOnce({ ...f.options, pane: "work/p3" }, true);
+
+    assert.deepEqual(result.changes.map((c) => [c.kind, c.id]), [["pane", "work/p3"]]);
+    assert.equal(f.state.paneNames.p3, "Review Native Adapter");
+    assert.deepEqual(f.state.marks, { "work/t3": "Review Native Adapter" }, "the mark goes to the remote terminal");
+    assert.equal(f.state.name, "Prepare Fleet PRs");
+  } finally { await f.cleanup(); }
 });
 
 test("an unavailable native app fails without falling back to the daemon", async () => {

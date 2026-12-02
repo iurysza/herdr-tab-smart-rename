@@ -5,7 +5,8 @@ import { z } from "zod";
 import type { NativeActivation, NativeInstallPaths } from "./native-service.ts";
 
 // The in-app trigger: a headless herdr-app mod opened by one key. Opening it runs
-// `rename-now` for the focused tab through the installed payload, toasts, and closes.
+// `rename-now` for the focused tab and pane through the installed payload, toasts, and closes.
+// With two or more agents in the tab, rename-now names the focused agent's pane instead of the tab.
 export const TRIGGER_MOD = "smart-rename";
 
 export const TRIGGER_KEY = "ctrl-shift-r";
@@ -55,10 +56,10 @@ export function renderTriggerMod(activation: NativeActivation, paths: NativeInst
   const command = ["/usr/bin/env", "-i", ...env, path.join(root, "src/run-bun.sh"), path.join(root, "src/herdr-app-cli.ts"), "rename-now"];
   const tail = ["--config-dir", activation.configDir];
 
-  const main = `// Smart Rename: name the focused tab now.
+  const main = `// Smart Rename: name the focused tab now, or the focused agent's pane when agents share the tab.
 ${OWNER_MARK}
 // Opened by a key as a 1×1 headless overlay (keys.json: "${TRIGGER_KEY}": "${TRIGGER_ACTION}").
-// On open it runs the installed native CLI for the focused tab (local or machine/ remote),
+// On open it runs the installed native CLI for the focused tab and pane (local or machine/ remote),
 // shows the result as a toast and closes itself. Nothing is drawn.
 
 import { View, div } from "gpui-kit";
@@ -70,7 +71,7 @@ const CWD = ${JSON.stringify(root)};
 
 function describe(result) {
   const changes = result.changes ?? [];
-  const change = changes.find((c) => c.kind === "tab") ?? changes[0];
+  const change = changes.find((c) => c.kind === "pane") ?? changes.find((c) => c.kind === "tab") ?? changes[0];
   if (change) return { level: "success", body: \`\${change.from} → \${change.to}\` };
   const failed = (result.outcomes ?? []).find((o) => o.status === "failed");
   if (failed) return { level: "error", body: failed.reason ?? "rename failed" };
@@ -78,9 +79,10 @@ function describe(result) {
   return { level: "info", body: reason ? \`No change: \${reason}\` : "No change" };
 }
 
-async function renameNow(tab) {
+async function renameNow(tab, pane) {
   try {
-    const r = await exec(COMMAND[0], [...COMMAND.slice(1), "--tab", tab, ...TAIL], { cwd: CWD });
+    const target = pane ? ["--tab", tab, "--pane", pane] : ["--tab", tab];
+    const r = await exec(COMMAND[0], [...COMMAND.slice(1), ...target, ...TAIL], { cwd: CWD });
     let result = null;
     try { result = JSON.parse(r.stdout); } catch {}
     if (r.code !== 0 && !result) {
@@ -98,11 +100,12 @@ async function renameNow(tab) {
 export default class SmartRename extends View {
   init(_props, cx) {
     const overlay = props()?.overlay;
-    const tab = focused()?.tab;
+    const where = focused();
+    const tab = where?.tab;
     if (!tab) notify({ title: "Smart Rename", body: "No focused tab", level: "warning", timeout: 3000 });
     else {
-      notify({ title: "Smart Rename", body: "Naming tab…", level: "info", timeout: 2500 });
-      cx.spawn(async () => { await renameNow(tab); });
+      notify({ title: "Smart Rename", body: "Naming…", level: "info", timeout: 2500 });
+      cx.spawn(async () => { await renameNow(tab, where?.pane ?? null); });
     }
     if (overlay) closeOverlay(overlay);
   }
