@@ -740,6 +740,9 @@ test("install writes the trigger mod and binds a free key once, with a backup of
     assert.ok(rendered["main.js"].includes(`"--config-dir",${JSON.stringify(f.paths.configDir)}`));
     assert.ok(rendered["main.js"].includes(`"HERDR_APP_HOME=${f.env.HERDR_APP_HOME}"`));
     assert.equal(rendered["main.js"].includes("secret"), false);
+    // Closing the overlay cancels the mod's tasks: it closes only after the result toast, and logs each press.
+    assert.ok(rendered["main.js"].includes("try { await renameNow(tab, where?.pane ?? null); } finally { done(); }"));
+    assert.ok(rendered["main.js"].includes(JSON.stringify(path.join(f.paths.runtimeDir, "trigger.log"))));
     assert.equal(rendered["main.js"].includes("daemon-tab-do-not-inherit"), false);
 
     const second = await f.install(f.versions[1]);
