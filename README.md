@@ -142,3 +142,7 @@ bun test
 ```
 
 On macOS, run `bun scripts/test-contained.ts` to isolate tests from your home directory and network. `src/` holds the native service, daemon worker, context collectors, and model providers; `installer/` holds the release installer; `docs/naming-policy.md` is both documentation and the runtime's default system prompt.
+
+## License
+
+[MIT](LICENSE). Bundled third-party files keep their own licenses.
